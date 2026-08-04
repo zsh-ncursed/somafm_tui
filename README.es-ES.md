@@ -4,6 +4,8 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8+-blue.svg)](https://www.python.org/downloads/)
 
+**Idiomas:** [English](README.md) | [Español](README.es-ES.md)
+
 **SomaFM TUI Player** es una aplicación moderna de terminal para escuchar [SomaFM](https://somafm.com/) — la legendaria radio por internet con más de 40 canales únicos.
 
 La aplicación combina una interfaz minimalista, ricas funcionalidades y un bajo consumo de recursos, lo que la hace ideal para flujos de trabajo basados en terminal.
