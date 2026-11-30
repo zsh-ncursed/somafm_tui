@@ -257,6 +257,24 @@ class TestHttpClientRetry:
             assert result is None
             assert mock_get_session.return_value.get.call_count == 2
 
+    def test_http_500_uses_three_total_attempts(self):
+        """A 500 must not trigger both adapter and manual retries (12 calls)."""
+        import requests
+        client = HttpClient(retries=3, backoff_factor=0)
+        response = Mock()
+        response.status_code = 500
+        response.raise_for_status.side_effect = requests.HTTPError(
+            "500 Server Error", response=response
+        )
+
+        with patch.object(client, "get_session") as mock_get_session:
+            mock_get_session.return_value.get.return_value = response
+
+            result = client.fetch_json("https://example.com/api")
+
+            assert result is None
+            assert mock_get_session.return_value.get.call_count == 3
+
     def test_fetch_json_retries_on_request_exception(self):
         """Should retry on RequestException."""
         import requests

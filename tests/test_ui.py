@@ -332,17 +332,34 @@ class TestVolumeBarRendering:
             assert text.strip() == '50%' or text == ' 50%', f"Expected percentage, got: {text!r}"
 
 
-class TestDisplayHelpers:
-    """Tests for display helper methods."""
+class TestHelpOverlay:
+    """The help overlay must fit small terminals and be scrollable."""
 
-    def test_handle_volume_display_expired(self):
-        """Should handle expired volume indicator."""
+    def test_help_fits_24_rows(self):
         screen = UIScreen()
-        screen.volume_display = 75
-        screen.volume_display_time = 0  # Expired
-        mock_stdscr = Mock()
-        mock_stdscr.getmaxyx.return_value = (24, 80)
+        window = Mock()
+        window.getmaxyx.return_value = (24, 80)
 
-        screen._handle_volume_display(mock_stdscr)
+        with patch("curses.color_pair", return_value=1):
+            screen._display_help(window, 24, 80, scroll=0)
 
-        # Volume indicator should be cleared (method handles it)
+        draw_calls = [draw_call.args for draw_call in window.addstr.call_args_list]
+        assert draw_calls
+        assert all(0 <= args[0] < 24 for args in draw_calls)
+        rendered = "\n".join(str(args[2]) for args in draw_calls)
+        assert "Keyboard Shortcuts" in rendered
+
+    def test_help_scrolls_to_later_sections(self):
+        screen = UIScreen()
+        window = Mock()
+        max_scroll = screen.get_help_max_scroll(24)
+
+        assert max_scroll > 0
+        with patch("curses.color_pair", return_value=1):
+            screen._display_help(window, 24, 80, scroll=max_scroll)
+
+        rendered = "\n".join(
+            str(draw_call.args[2]) for draw_call in window.addstr.call_args_list
+        )
+        assert "Quit" in rendered
+        assert "Keyboard Shortcuts" not in rendered

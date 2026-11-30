@@ -26,7 +26,6 @@ from ..constants import (
     MAX_SLEEP_INPUT_DIGITS,
     SLEEP_FIRST_DIGIT_MAX,
     SLEEP_SECOND_DIGIT_AFTER_4_MAX,
-    TIMER_CHECK_INTERVAL,
     TIMER_DISPLAY_UPDATE_INTERVAL,
 )
 
@@ -68,13 +67,13 @@ class StateManager:
 
         # Help state
         self.show_help = False
+        self.help_scroll = 0
 
         # Sleep timer state
         self.sleep_timer = SleepTimer()
         self.sleep_overlay_active = False
         self.sleep_input = ""
         self._last_timer_display = 0.0
-        self._last_timer_check = 0.0
 
         # Theme state
         self._current_theme = config.get("theme", "default")
@@ -84,6 +83,9 @@ class StateManager:
         self._favorites_file = os.path.join(
             os.path.dirname(config_file), "channel_favorites.json"
         )
+        self._favorites_cache: Optional[Set[str]] = None
+        self._favorites_cache_mtime: Optional[float] = None
+        self._favorites_cache_path: Optional[str] = None
 
         # Footer visibility state
         self.show_footer = config.get("show_footer", True)
@@ -113,12 +115,12 @@ class StateManager:
                 channels = filter_channels_by_query(channels, self.search_query)
             return channels
         
-        # Filter by favorites if enabled
+        # Filter by favorites if enabled. An empty favorites set means an
+        # empty list, not "show everything".
         if self.show_only_favorites:
-            favorites = load_favorites(self._favorites_file)
-            if favorites:
-                channels = [ch for ch in channels if ch.id in favorites]
-        
+            favorites = self.get_channel_favorites(self._favorites_file)
+            channels = [ch for ch in channels if ch.id in favorites]
+
         return channels
 
     def navigate_up(self, step: int = 1) -> None:
@@ -134,6 +136,15 @@ class StateManager:
         if channels:
             self.current_index = min(len(channels) - 1, self.current_index + step)
             self._notify_state_change()
+
+    def set_current_index(self, index: int) -> None:
+        """Select an index in the current display list and redraw."""
+        channels = self.get_channels_to_display()
+        if channels:
+            self.current_index = max(0, min(len(channels) - 1, index))
+        else:
+            self.current_index = 0
+        self._notify_state_change()
 
     def navigate_page_up(self, page_size: int = 10) -> None:
         """Navigate page up."""
@@ -204,13 +215,19 @@ class StateManager:
     def toggle_help(self) -> None:
         """Toggle help overlay."""
         self.show_help = not self.show_help
+        self.help_scroll = 0
+        self._notify_state_change()
+
+    def scroll_help(self, delta: int, max_scroll: int) -> None:
+        """Scroll the help overlay within its available content height."""
+        self.help_scroll = max(0, min(max_scroll, self.help_scroll + delta))
         self._notify_state_change()
 
     def toggle_show_only_favorites(self) -> None:
         """Toggle show only favorites mode."""
         self.show_only_favorites = not self.show_only_favorites
         self.config["show_only_favorites"] = self.show_only_favorites
-        save_config(self.config)
+        save_config(self.config, self.config_file)
         self.current_index = 0
         self._notify_state_change()
 
@@ -218,12 +235,13 @@ class StateManager:
         """Toggle footer visibility."""
         self.show_footer = not self.show_footer
         self.config["show_footer"] = self.show_footer
-        save_config(self.config)
+        save_config(self.config, self.config_file)
         self._notify_state_change()
 
     def hide_help(self) -> None:
         """Hide help overlay."""
         self.show_help = False
+        self.help_scroll = 0
         self._notify_state_change()
 
     def show_sleep_overlay(self) -> None:
@@ -314,15 +332,11 @@ class StateManager:
             True if timer has expired and app should shut down
         """
         current_time = time.time()
-
-        # Check timer expiration every TIMER_CHECK_INTERVAL seconds
-        if self.sleep_timer.is_active():
-            if current_time - self._last_timer_check >= TIMER_CHECK_INTERVAL:
-                self._last_timer_check = current_time
-
-            if self.sleep_timer.get_remaining_seconds() <= 0:
-                logging.info("Sleep timer expired, shutting down")
-                return True
+        end_time = self.sleep_timer.end_time
+        if end_time is not None and current_time >= end_time:
+            logging.info("Sleep timer expired, shutting down")
+            self.cancel_sleep_timer()
+            return True
 
         return False
 
@@ -406,16 +420,32 @@ class StateManager:
         """Get current theme name."""
         return self._current_theme
 
-    def get_channel_favorites(self, favorites_file: str) -> Set[str]:
-        """Load favorite channel IDs.
-        
-        Args:
-            favorites_file: Path to favorites file
-            
-        Returns:
-            Set of favorite channel IDs
-        """
-        return load_favorites(favorites_file)
+    def get_channel_favorites(self, favorites_file: Optional[str] = None) -> Set[str]:
+        """Load favorite channel IDs, using a small mtime-based cache."""
+        path = os.path.abspath(favorites_file or self._favorites_file)
+        try:
+            mtime: Optional[float] = os.path.getmtime(path)
+        except OSError:
+            mtime = None
+
+        if (
+            self._favorites_cache is not None
+            and self._favorites_cache_path == path
+            and self._favorites_cache_mtime == mtime
+        ):
+            return set(self._favorites_cache)
+
+        favorites = load_favorites(path)
+        self._favorites_cache = favorites
+        self._favorites_cache_mtime = mtime
+        self._favorites_cache_path = path
+        return set(favorites)
+
+    def invalidate_favorites_cache(self) -> None:
+        """Drop the favorites cache after a write."""
+        self._favorites_cache = None
+        self._favorites_cache_mtime = None
+        self._favorites_cache_path = None
 
     def get_selected_channel(self) -> Optional[Channel]:
         """Get currently selected channel.

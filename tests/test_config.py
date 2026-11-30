@@ -271,3 +271,22 @@ class TestLoadAndSaveConfig:
                 content = config_file.read_text()
                 assert "volume" in content
                 assert "60" in content
+
+    def test_custom_config_path_creates_parent_directory(self, tmp_path):
+        """--config should create its own parent directory."""
+        custom = tmp_path / "nested" / "custom.cfg"
+
+        ensure_config_dir(str(custom))
+
+        assert custom.parent.is_dir()
+
+    def test_save_and_load_custom_config_path(self, tmp_path):
+        """Custom paths must not fall back to the default config file."""
+        custom = tmp_path / "nested" / "custom.cfg"
+
+        save_config({"volume": 33, "theme": "default"}, str(custom))
+        loaded = load_config(str(custom))
+
+        assert custom.is_file()
+        assert loaded["volume"] == 33
+        assert loaded["theme"] == "default"

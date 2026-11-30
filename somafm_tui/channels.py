@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Set, Optional, Callable
 import requests
 
 from .models import Channel
-from .http_client import fetch_json, fetch_json_async
+from .http_client import fetch_json
 
 API_URL = "https://api.somafm.com/channels.json"
 DEFAULT_TIMEOUT = 10  # seconds
@@ -28,39 +28,43 @@ def fetch_channels(
     Fetch channels from SomaFM API.
     Uses caching to reduce API load.
     """
-    # Try to use cache first
+    # Try to use cache first, but remember a stale copy for offline fallback.
+    cached_data: Optional[Dict[str, Any]] = None
     if cache_file and os.path.exists(cache_file):
         try:
-            cache_age = time.time() - os.path.getmtime(cache_file)
-            if cache_age < cache_max_age:
-                logging.debug(f"Using cached channels (age: {cache_age:.0f}s)")
-                with open(cache_file, "r") as f:
-                    data = json.load(f)
-                    channels_data = data.get("channels", [])
+            with open(cache_file, "r") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict) and isinstance(loaded.get("channels"), list):
+                cached_data = loaded
+                cache_age = time.time() - os.path.getmtime(cache_file)
+                if cache_age < cache_max_age:
+                    logging.debug(f"Using cached channels (age: {cache_age:.0f}s)")
+                    channels_data = cached_data["channels"]
                     return [Channel.from_api_response(ch) for ch in channels_data]
-        except (json.JSONDecodeError, IOError) as e:
+            else:
+                logging.warning("Ignoring cache with unexpected structure")
+        except (json.JSONDecodeError, IOError, OSError) as e:
             logging.warning(f"Failed to read cache: {e}")
 
-    # Fetch from API
-    data = fetch_json(API_URL, timeout=timeout)
+    # With a stale cache available, do not spend the full timeout three times:
+    # fail over to the cache quickly when the network is unreachable.
+    effective_timeout = min(timeout, 3) if cached_data is not None else timeout
+    data = fetch_json(API_URL, timeout=effective_timeout)
 
     if data is None:
-        # Try to use stale cache if network fails
-        if cache_file and os.path.exists(cache_file):
+        if cached_data is not None:
             logging.warning("Using stale cache due to network error")
-            try:
-                with open(cache_file, "r") as f:
-                    data = json.load(f)
-                    channels_data = data.get("channels", [])
-                    return [Channel.from_api_response(ch) for ch in channels_data]
-            except (json.JSONDecodeError, IOError):
-                pass
+            channels_data = cached_data.get("channels", [])
+            return [Channel.from_api_response(ch) for ch in channels_data]
         raise ConnectionError(f"Failed to fetch channels from {API_URL}")
+
+    if not isinstance(data, dict) or not isinstance(data.get("channels"), list):
+        raise ValueError("Unexpected response from SomaFM API")
 
     # Save to cache
     if cache_file:
         try:
-            os.makedirs(os.path.dirname(cache_file), exist_ok=True)
+            os.makedirs(os.path.dirname(os.path.abspath(cache_file)), exist_ok=True)
             with open(cache_file, "w") as f:
                 json.dump(data, f)
             logging.debug("Channels cached successfully")
@@ -204,15 +208,19 @@ def load_favorites(favorites_file: str) -> Set[str]:
 
     try:
         with open(favorites_file, "r") as f:
-            return set(json.load(f))
-    except json.JSONDecodeError:
+            data = json.load(f)
+        if not isinstance(data, list):
+            return set()
+        return {item for item in data if isinstance(item, str)}
+    except (json.JSONDecodeError, OSError, TypeError, ValueError):
         return set()
 
 
 def save_favorites(favorites_file: str, favorites: Set[str]) -> None:
     """Save favorite channels list."""
     try:
-        os.makedirs(os.path.dirname(favorites_file), exist_ok=True)
+        parent = os.path.dirname(os.path.abspath(favorites_file))
+        os.makedirs(parent, exist_ok=True)
         with open(favorites_file, "w") as f:
             json.dump(list(favorites), f)
     except IOError as e:

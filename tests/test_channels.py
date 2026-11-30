@@ -408,6 +408,24 @@ class TestFavorites:
 
             assert favorites == set()
 
+    def test_load_favorites_rejects_non_list_payload(self):
+        """A JSON object must not be treated as a favorites list."""
+        with patch('os.path.exists', return_value=True), \
+             patch('builtins.open', mock_open(read_data=json.dumps({"ch1": True}))):
+
+            favorites = load_favorites("/tmp/favorites.json")
+
+            assert favorites == set()
+
+    def test_load_favorites_ignores_non_string_entries(self):
+        """Only channel-id strings are valid favorites."""
+        with patch('os.path.exists', return_value=True), \
+             patch('builtins.open', mock_open(read_data=json.dumps(["ch1", 2, None, {"id": "x"}]))):
+
+            favorites = load_favorites("/tmp/favorites.json")
+
+            assert favorites == {"ch1"}
+
     def test_save_favorites_success(self):
         """Should save favorites to file."""
         favorites = {"ch1", "ch2"}

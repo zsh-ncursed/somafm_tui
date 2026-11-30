@@ -4,7 +4,7 @@ Handles all user input including keyboard navigation, search, and sleep timer.
 """
 
 import curses
-from typing import Any, Optional, Tuple
+from typing import Any, Optional
 
 from .playback import PlaybackController
 from .state import StateManager
@@ -49,8 +49,34 @@ class InputHandler:
             self._handle_sleep_input(key)
         elif self.state.is_searching:
             self._handle_search_input(key)
+        elif getattr(self.state, "show_help", False):
+            self._handle_help_input(key)
         else:
             self._handle_normal_input(key)
+
+    def _handle_help_input(self, key: Any) -> None:
+        """Handle scrolling/closing while the help overlay is open."""
+        if key == chr(27) or key == 27 or key == "?":
+            self.state.hide_help()
+        elif key in ("q", "Q"):
+            self.state.stop()
+        elif key == curses.KEY_UP or (isinstance(key, str) and key == "k"):
+            self._scroll_help(-1)
+        elif key == curses.KEY_DOWN or (isinstance(key, str) and key == "j"):
+            self._scroll_help(1)
+        elif key == curses.KEY_PPAGE:
+            self._scroll_help(-5)
+        elif key == curses.KEY_NPAGE:
+            self._scroll_help(5)
+
+    def _scroll_help(self, delta: int) -> None:
+        max_y = 24
+        if self._stdscr:
+            try:
+                max_y = self._stdscr.getmaxyx()[0]
+            except (curses.error, TypeError, ValueError):
+                pass
+        self.state.scroll_help(delta, self.ui.get_help_max_scroll(max_y))
 
     def _handle_sleep_input(self, key: Any) -> None:
         """Handle input in sleep overlay mode.
@@ -92,10 +118,12 @@ class InputHandler:
         elif key in (curses.KEY_BACKSPACE, "\b", "\x7f"):
             self.state.remove_search_char()
         elif isinstance(key, str) and len(key) == 1 and key.isprintable():
+            # Search is text entry: j/k/l must type characters, not control
+            # navigation. Use arrow keys and Enter for navigation/playback.
             self.state.add_search_char(key)
-        elif key == curses.KEY_UP or (isinstance(key, str) and key == "k"):
+        elif key == curses.KEY_UP:
             self.state.navigate_up()
-        elif key == curses.KEY_DOWN or (isinstance(key, str) and key == "j"):
+        elif key == curses.KEY_DOWN:
             self.state.navigate_down()
         elif key == curses.KEY_PPAGE:
             if self.playback.is_playing:
@@ -105,17 +133,18 @@ class InputHandler:
             if self.playback.is_playing:
                 self.playback.decrease_volume()
                 self._show_volume_overlay()
-        elif key in (curses.KEY_ENTER, "\n", "\r") or (isinstance(key, str) and key == "l"):
+        elif key in (curses.KEY_ENTER, "\n", "\r"):
             selected = self.state.get_selected_channel()
             if selected:
-                channels = self.state.get_all_channels()
-                # Find original index
-                for i, ch in enumerate(channels):
-                    if ch.id == selected.id:
-                        self.state.current_index = i
-                        break
                 self.playback.play_channel(selected, self.state.current_index)
                 self.state.exit_search()
+                # Keep the selection on the played channel after the search
+                # filter disappears (favorites mode may still filter it).
+                displayed = self.state.get_channels_to_display()
+                for index, channel in enumerate(displayed):
+                    if channel.id == selected.id:
+                        self.state.set_current_index(index)
+                        break
 
     def _handle_normal_input(self, key: Any) -> None:
         """Handle input in normal mode.

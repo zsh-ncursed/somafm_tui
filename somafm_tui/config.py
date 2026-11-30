@@ -107,25 +107,30 @@ def get_default_config() -> Dict[str, Any]:
     return DEFAULT_CONFIG.copy()
 
 
-def ensure_config_dir() -> None:
-    """Create the configuration directory if it doesn't exist."""
-    os.makedirs(CONFIG_DIR, exist_ok=True)
+def ensure_config_dir(config_file: Optional[str] = None) -> None:
+    """Create the default or a custom configuration directory."""
+    if config_file is None:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+    else:
+        path = os.path.abspath(config_file)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
 
 
-def load_config() -> Dict[str, Any]:
-    """Load configuration from file using configparser."""
-    ensure_config_dir()
+def load_config(config_file: Optional[str] = None) -> Dict[str, Any]:
+    """Load configuration from *config_file* (default: CONFIG_FILE)."""
+    path = os.path.abspath(config_file or CONFIG_FILE)
+    ensure_config_dir(path)
 
     # If config file doesn't exist, create with defaults
-    if not os.path.exists(CONFIG_FILE):
-        save_config(DEFAULT_CONFIG)
+    if not os.path.exists(path):
+        save_config(DEFAULT_CONFIG, path)
         return get_default_config()
 
     config = get_default_config()
 
     try:
         parser = configparser.ConfigParser()
-        parser.read(CONFIG_FILE)
+        parser.read(path)
 
         if parser.has_section("somafm"):
             for key in CONFIG_TYPES:
@@ -147,9 +152,10 @@ def load_config() -> Dict[str, Any]:
     return config
 
 
-def save_config(config: Dict[str, Any]) -> None:
-    """Save configuration to file using configparser."""
-    ensure_config_dir()
+def save_config(config: Dict[str, Any], config_file: Optional[str] = None) -> None:
+    """Save configuration to *config_file* (default: CONFIG_FILE)."""
+    path = os.path.abspath(config_file or CONFIG_FILE)
+    ensure_config_dir(path)
 
     parser = configparser.ConfigParser()
 
@@ -161,7 +167,7 @@ def save_config(config: Dict[str, Any]) -> None:
             value = str(value).lower()
         parser.set("somafm", key, str(value))
 
-    with open(CONFIG_FILE, "w") as f:
+    with open(path, "w") as f:
         f.write("# Configuration file for SomaFM TUI Player\n")
         f.write("#\n")
         for key, comment in CONFIG_COMMENTS.items():
@@ -170,13 +176,18 @@ def save_config(config: Dict[str, Any]) -> None:
         parser.write(f)
 
 
-def update_config(key: str, value: Any, config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def update_config(
+    key: str,
+    value: Any,
+    config: Optional[Dict[str, Any]] = None,
+    config_file: Optional[str] = None,
+) -> Dict[str, Any]:
     """Update a single configuration value and save."""
     if config is None:
-        config = load_config()
+        config = load_config(config_file)
 
     config[key] = value
-    save_config(config)
+    save_config(config, config_file)
     return config
 
 

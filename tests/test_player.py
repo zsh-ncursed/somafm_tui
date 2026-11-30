@@ -58,6 +58,7 @@ class TestCreateSignalHandler:
 
         assert player._signal_received is True
         assert player.running is False
+        player.request_stop.assert_called_once()
 
     def test_signal_handler_with_garbage_collected_player(self):
         """Should handle garbage collected player."""

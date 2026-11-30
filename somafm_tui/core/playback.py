@@ -6,21 +6,21 @@ Manages audio playback including play, pause, stop, volume control, and bitrate 
 import json
 import logging
 import time
-from typing import Any, Dict, List, Optional, Callable, Tuple
+from typing import Any, Dict, Optional, Callable, Tuple, TYPE_CHECKING
 
 from ..models import Channel, TrackMetadata
-from ..mpris_service import MPRISService
 from ..ui import UIScreen
 from ..channels import (
     load_channel_usage,
     save_channel_usage,
     clean_channel_usage,
-    load_favorite_tracks,
     add_favorite_track,
-    is_track_favorite,
     toggle_favorite,
 )
 from .state import StateManager
+
+if TYPE_CHECKING:
+    from ..mpris_service import MPRISService
 
 
 class PlaybackController:
@@ -56,7 +56,7 @@ class PlaybackController:
         self.channel_favorites_file = channel_favorites_file
         self.track_favorites_file = track_favorites_file
 
-        self.mpris_service: Optional[MPRISService] = None
+        self.mpris_service: Optional["MPRISService"] = None
         self.current_channel: Optional[Channel] = None
         self.current_metadata = TrackMetadata()
         self.current_bitrate = ""
@@ -65,7 +65,7 @@ class PlaybackController:
 
         self._on_playback_change: Optional[Callable] = None
 
-    def set_mpris_service(self, mpris_service: Optional[MPRISService]) -> None:
+    def set_mpris_service(self, mpris_service: Optional["MPRISService"]) -> None:
         """Set MPRIS service reference."""
         self.mpris_service = mpris_service
 
@@ -276,22 +276,27 @@ class PlaybackController:
         if not channels:
             return False, "No channels available"
 
-        # Get selected channel from state manager (correct index)
-        current_index = self.state_manager.current_index
-        if current_index < len(channels):
-            channel_id = channels[current_index].id
-            favorites = toggle_favorite(channel_id, self.channel_favorites_file)
+        # Resolve the selected channel through the current (possibly filtered)
+        # display list instead of indexing the unfiltered channel list.
+        channel = self.state_manager.get_selected_channel()
+        if channel is None:
+            return False, "Cannot toggle favorite"
 
-            is_favorite = channel_id in favorites
-            message = "Added to favorites" if is_favorite else "Removed from favorites"
+        channel_id = channel.id
+        favorites = toggle_favorite(channel_id, self.channel_favorites_file)
 
-            # Trigger UI update
-            if self._on_playback_change:
-                self._on_playback_change()
+        invalidate = getattr(self.state_manager, "invalidate_favorites_cache", None)
+        if callable(invalidate):
+            invalidate()
 
-            return True, message
+        is_favorite = channel_id in favorites
+        message = "Added to favorites" if is_favorite else "Removed from favorites"
 
-        return False, "Cannot toggle favorite"
+        # Trigger UI update
+        if self._on_playback_change:
+            self._on_playback_change()
+
+        return True, message
 
     def toggle_favorite_track(self) -> Tuple[bool, str]:
         """Add current track to favorites.

@@ -101,9 +101,12 @@ class HttpClient:
         """
         session = requests.Session()
         
+        # Retries are performed explicitly in _fetch_with_retry(). Keeping
+        # urllib3 retries enabled here would multiply every request by the
+        # retry count (e.g. 3 x 4 = 12 attempts) and delay offline startup.
         retry_strategy = Retry(
-            total=self.retries,
-            backoff_factor=self.backoff_factor,
+            total=0,
+            backoff_factor=0,
             status_forcelist=[429, 500, 502, 503, 504],
             allowed_methods=["HEAD", "GET", "OPTIONS"],
         )

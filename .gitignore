@@ -55,5 +55,8 @@ backlog.md
 # PyPI credentials
 .pypirc
 
+# Graphify (code graph index)
+graphify-out/
+
 # Exception for TypeScript project
 !somafm_tui_ts/lib/

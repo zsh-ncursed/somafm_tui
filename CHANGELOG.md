@@ -5,6 +5,47 @@ All notable changes to SomaFM TUI Player will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.1] - 2026-11-30
+
+### Fixed
+- **Startup `NameError` paths** — channel loading, MPRIS startup and
+  `--config` no longer depend on imports made inside `main()`.
+- **SIGINT/SIGTERM did not stop the player** — the signal handler now stops
+  `StateManager`; graceful shutdown also works from MPRIS `Quit`.
+- **Sleep timer never fired** — expiry is checked against `end_time` before
+  `SleepTimer.is_active()` becomes false; the timer resets correctly.
+- **MPRIS controls** — all methods use the playback/state controllers on the
+  curses main thread; read-only D-Bus properties are declared READ, so the
+  service starts with `dbus-next` 0.2.3. `Next`, `Pause`, `Volume`,
+  `Metadata` and `Quit` have regression coverage.
+- **Help overlay invisible on 24-row terminals** — it is clipped and
+  scrollable to the available height, with arrows, `j`/`k` and PageUp/PageDown.
+- **Favorites-only index bug** — toggling favorites and `--play` now use the
+  selected channel from the filtered list; `--play` temporarily shows all
+  channels when favorites hide the requested one.
+- **`--volume` / config volume** — applied to mpv at startup.
+- **`--config`** — usage/favorites files are created next to the custom
+  config file instead of `~/.config/somafm_tui`.
+- **Search text** — `j`/`k`/`l` are typed into the query again; Enter keeps
+  the played channel selected after the filter closes.
+- **MPV metadata thread** — metadata is applied on the curses main thread.
+- **HTTP retries** — 500/502/503/504 are retried 3 times, not 12; stale
+  cache is used quickly when the network is unavailable.
+- **AUR version** — PKGBUILD installs `.dist-info` metadata, so `--version`
+  and the help overlay report the packaged version instead of `0.0.0-dev`.
+
+### Changed
+- `--list-themes` works before dependency checks; missing `dbus-next` is
+  reported as optional instead of aborting startup.
+- Private temporary directory is created with `0700`; cache/favorites
+  parsing tolerates malformed files.
+- `--verbose` now controls DEBUG logging.
+
+### Technical
+- Lazy imports keep `somafm_tui.player` importable without `mpv`, `requests`
+  or `dbus_next`.
+- Regression suite expanded to 517 tests, including AUR packaging metadata.
+
 ## [0.9.0] - 2026-07-24
 
 ### Added

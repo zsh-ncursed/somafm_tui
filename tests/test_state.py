@@ -606,16 +606,15 @@ class TestSleepTimer:
         assert result is False
 
     def test_check_sleep_timer_expired(self):
-        """Should return True when timer expired."""
+        """Should return True once end_time is in the past."""
         manager = self._create_manager()
-        # Set timer with 0 remaining seconds to simulate expiration
-        manager.sleep_timer._remaining_seconds = 0
-        manager._last_timer_check = 0
+        manager.sleep_timer.end_time = time.time() - 1
 
         result = manager.check_sleep_timer()
 
-        # Timer with 0 remaining should be considered expired
-        assert result is True or manager.sleep_timer.get_remaining_seconds() <= 0
+        assert result is True
+        assert not manager.sleep_timer.is_active()
+        assert manager.sleep_timer.end_time is None
 
     def test_should_update_timer_display(self):
         """Should return True when display should update."""

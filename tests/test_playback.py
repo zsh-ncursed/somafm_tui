@@ -676,7 +676,7 @@ class TestToggleFavorite:
         controller = self._create_controller()
         channel = Channel(id="test", title="Test")
         controller.player_instance.channels = [channel]
-        controller.state_manager.current_index = 0
+        controller.state_manager.get_selected_channel.return_value = channel
         callback = Mock()
         controller.set_on_playback_change(callback)
 
@@ -695,7 +695,7 @@ class TestToggleFavorite:
         controller = self._create_controller()
         channel = Channel(id="test", title="Test")
         controller.player_instance.channels = [channel]
-        controller.state_manager.current_index = 0
+        controller.state_manager.get_selected_channel.return_value = channel
 
         with patch('somafm_tui.core.playback.toggle_favorite') as mock_toggle:
             mock_toggle.return_value = set()
@@ -705,16 +705,34 @@ class TestToggleFavorite:
             assert success is True
             assert "Removed" in message
 
-    def test_toggle_channel_favorite_index_out_of_range(self):
-        """Should handle index out of range."""
+    def test_toggle_channel_favorite_no_selection(self):
+        """Should handle a selection that points outside the display list."""
         controller = self._create_controller()
         controller.player_instance.channels = [Channel(id="test", title="Test")]
-        controller.state_manager.current_index = 10
+        controller.state_manager.get_selected_channel.return_value = None
 
         success, message = controller.toggle_channel_favorite()
 
         assert success is False
         assert "Cannot toggle" in message
+
+    def test_toggle_channel_favorite_uses_filtered_selection(self):
+        """Should toggle the selected channel, not channels[index]."""
+        controller = self._create_controller()
+        channel_a = Channel(id="a", title="A")
+        channel_b = Channel(id="b", title="B")
+        controller.player_instance.channels = [channel_a, channel_b]
+        controller.state_manager.get_selected_channel.return_value = channel_b
+
+        with patch('somafm_tui.core.playback.toggle_favorite') as mock_toggle:
+            mock_toggle.return_value = {"b"}
+
+            success, _ = controller.toggle_channel_favorite()
+
+            assert success is True
+            mock_toggle.assert_called_once_with(
+                "b", controller.channel_favorites_file
+            )
 
     def test_toggle_favorite_track_no_channel_playing(self):
         """Should return error when no channel playing."""

@@ -5,17 +5,15 @@ import os
 import time
 from typing import Any, Dict, List, Optional, Set
 
-from .models import TrackMetadata, Channel
+from . import __version__
 from .constants import (
-    VOLUME_BAR_COLOR_PAIR,
-    VOLUME_ICON_COLOR_PAIR,
-    MAX_TRACK_HISTORY_ENTRIES,
-    CHANNEL_PANEL_MIN_WIDTH,
-    CHANNEL_PANEL_MAX_WIDTH,
-    INSTRUCTION_LINES,
-    VOLUME_DISPLAY_TIMEOUT,
     HELP_OVERLAY_WIDTH,
+    MAX_TRACK_HISTORY_ENTRIES,
+    VOLUME_BAR_COLOR_PAIR,
+    VOLUME_DISPLAY_TIMEOUT,
+    VOLUME_ICON_COLOR_PAIR,
 )
+from .models import Channel, TrackMetadata
 
 # Emoji-capable terminals we explicitly trust. Conservative: if not in this
 # set and no env override, fall back to the plain music note (no squares).
@@ -162,6 +160,44 @@ def get_favorite_icon() -> str:
     return "♥"
 
 
+HELP_TEXT = [
+    (f"SomaFM TUI v{__version__} - Keyboard Shortcuts", "header"),
+    ("", ""),
+    ("Navigation", "section"),
+    ("  ↑/k  - Move up", "normal"),
+    ("  ↓/j  - Move down", "normal"),
+    ("  Enter/l - Play selected channel", "normal"),
+    ("  ?     - Toggle this help", "normal"),
+    ("", ""),
+    ("Playback", "section"),
+    ("  Space - Pause/Resume", "normal"),
+    ("  h     - Stop playback", "normal"),
+    ("  r     - Cycle bitrate", "normal"),
+    ("  v/b   - Decrease/Increase volume", "normal"),
+    ("  PgUp  - Increase volume", "normal"),
+    ("  PgDn  - Decrease volume", "normal"),
+    ("", ""),
+    ("Channels", "section"),
+    ("  /     - Search channels", "normal"),
+    ("  f     - Add current track to favorites", "normal"),
+    ("  Ctrl+F - Toggle channel favorite", "normal"),
+    ("  z     - Show only favorites", "normal"),
+    ("  x     - Toggle footer", "normal"),
+    ("", ""),
+    ("Timer", "section"),
+    ("  s     - Set sleep timer", "normal"),
+    ("", ""),
+    ("Appearance", "section"),
+    ("  t/y   - Cycle theme (forward/back)", "normal"),
+    ("", ""),
+    ("Other", "section"),
+    ("  q     - Quit", "normal"),
+    ("  ESC   - Close search/help/timer", "normal"),
+]
+
+HELP_LINE_COUNT = len(HELP_TEXT)
+
+
 class UIScreen:
     """Base UI screen class with smart redraw optimization."""
 
@@ -222,6 +258,7 @@ class UIScreen:
         show_help: bool = False,
         current_bitrate: str = "",
         show_footer: bool = True,
+        help_scroll: int = 0,
     ) -> None:
         """Display combined interface with smart redraw optimization.
 
@@ -232,18 +269,14 @@ class UIScreen:
         - Channels list changes
         - Cache is invalidated (resize, theme change)
         """
-        import hashlib
-        import time
-
         # Store current theme name for use in _display_instructions
         self._current_theme_name = theme_name
 
         max_y, max_x = stdscr.getmaxyx()
-        current_time = time.time()
 
         # Show help overlay if enabled (always full redraw)
         if show_help:
-            self._display_help(stdscr, max_y, max_x)
+            self._display_help(stdscr, max_y, max_x, help_scroll)
             stdscr.refresh()
             return
 
@@ -264,8 +297,9 @@ class UIScreen:
         selection_changed = selected_index != self._prev_selected_index
         scroll_changed = scroll_offset != self._prev_scroll_offset
         favorites_changed = favorites_hash != self._prev_favorites_hash
+        current_channel_id = current_channel.id if current_channel else None
         playback_changed = (
-            current_channel != self._prev_current_channel_id or
+            current_channel_id != self._prev_current_channel_id or
             is_playing != self._prev_is_playing or
             current_bitrate != self._prev_bitrate
         )
@@ -752,11 +786,6 @@ class UIScreen:
             if current_line and len(lines) < available_lines:
                 lines.append(current_line)
 
-            # Determine if current theme is light - use different attributes for better visibility
-            from .themes import is_light_theme
-            theme_name = self._current_theme_name if hasattr(self, '_current_theme_name') else 'default'
-            is_light = is_light_theme(theme_name)
-            
             # Don't use A_DIM for instructions - it makes text too faint on all themes
             # Use bold attribute instead for better visibility
             attr = curses.color_pair(5) | curses.A_BOLD
@@ -969,93 +998,90 @@ class UIScreen:
         except curses.error:
             pass
 
-    def _display_help(self, stdscr: curses.window, max_y: int, max_x: int) -> None:
-        """Display help screen - drawn on main screen for proper cleanup."""
-        # Get version from package
-        from . import __version__
-        
-        help_text = [
-            (f"SomaFM TUI v{__version__} - Keyboard Shortcuts", "header"),
-            ("", ""),
-            ("Navigation", "section"),
-            ("  ↑/k  - Move up", "normal"),
-            ("  ↓/j  - Move down", "normal"),
-            ("  Enter/l - Play selected channel", "normal"),
-            ("  ?     - Toggle this help", "normal"),
-            ("", ""),
-            ("Playback", "section"),
-            ("  Space - Pause/Resume", "normal"),
-            ("  h     - Stop playback", "normal"),
-            ("  r     - Cycle bitrate", "normal"),
-            ("  v/b   - Decrease/Increase volume", "normal"),
-            ("  PgUp  - Increase volume", "normal"),
-            ("  PgDn  - Decrease volume", "normal"),
-            ("", ""),
-            ("Channels", "section"),
-            ("  /     - Search channels", "normal"),
-            ("  f     - Add current track to favorites", "normal"),
-            ("  Ctrl+F - Toggle channel favorite", "normal"),
-            ("  z     - Show only favorites", "normal"),
-            ("  x     - Toggle footer", "normal"),
-            ("", ""),
-            ("Timer", "section"),
-            ("  s     - Set sleep timer", "normal"),
-            ("", ""),
-            ("Appearance", "section"),
-            ("  t/y   - Cycle theme (forward/back)", "normal"),
-            ("", ""),
-            ("Other", "section"),
-            ("  q     - Quit", "normal"),
-            ("  ESC   - Close search/help/timer", "normal"),
-        ]
+    def get_help_max_scroll(self, max_y: int) -> int:
+        """Return the maximum help scroll for the current terminal height."""
+        if max_y < 5:
+            return 0
+        box_height = min(HELP_LINE_COUNT + 2, max_y - 2)
+        visible_lines = max(1, box_height - 3)
+        return max(0, HELP_LINE_COUNT - visible_lines)
 
-        # Calculate box size
-        box_height = len(help_text) + 2
-        box_width = min(HELP_OVERLAY_WIDTH, max_x - 10)  # Limit width to HELP_OVERLAY_WIDTH chars
-        box_y = (max_y - box_height) // 2
-        box_x = (max_x - box_width) // 2  # Center horizontally
+    def _display_help(
+        self,
+        stdscr: curses.window,
+        max_y: int,
+        max_x: int,
+        scroll: int = 0,
+    ) -> None:
+        """Display a scrollable help overlay that always fits the terminal."""
+        if max_y < 5 or max_x < 12:
+            return
+
+        box_height = min(HELP_LINE_COUNT + 2, max_y - 2)
+        box_width = max(10, min(HELP_OVERLAY_WIDTH, max_x - 2))
+        visible_lines = max(1, box_height - 3)
+        max_scroll = max(0, HELP_LINE_COUNT - visible_lines)
+        scroll = max(0, min(max_scroll, scroll))
+        box_y = max(0, (max_y - box_height) // 2)
+        box_x = max(0, (max_x - box_width) // 2)
+        text_width = max(1, box_width - 4)
 
         try:
-            # Clear area behind overlay first to prevent bleed-through
-            for y in range(box_y, box_y + box_height):
+            # Clear area behind overlay first to prevent bleed-through.
+            for y in range(box_y, min(box_y + box_height, max_y)):
                 stdscr.move(y, box_x)
                 stdscr.clrtoeol()
 
-            # Draw overlay box manually on main screen (not separate window)
-            stdscr.attron(curses.color_pair(3) | curses.A_BOLD)
-            
-            # Draw border
+            border_attr = curses.color_pair(3) | curses.A_BOLD
             for x in range(box_width):
-                stdscr.addstr(box_y, box_x + x, "─", curses.color_pair(3) | curses.A_BOLD)
-                stdscr.addstr(box_y + box_height - 1, box_x + x, "─", curses.color_pair(3) | curses.A_BOLD)
+                stdscr.addstr(box_y, box_x + x, "─", border_attr)
+                stdscr.addstr(
+                    box_y + box_height - 1, box_x + x, "─", border_attr
+                )
             for y in range(1, box_height - 1):
-                stdscr.addstr(box_y + y, box_x, "│", curses.color_pair(3) | curses.A_BOLD)
-                stdscr.addstr(box_y + y, box_x + box_width - 1, "│", curses.color_pair(3) | curses.A_BOLD)
-            
-            # Corners
-            stdscr.addstr(box_y, box_x, "┌", curses.color_pair(3) | curses.A_BOLD)
-            stdscr.addstr(box_y, box_x + box_width - 1, "┐", curses.color_pair(3) | curses.A_BOLD)
-            stdscr.addstr(box_y + box_height - 1, box_x, "└", curses.color_pair(3) | curses.A_BOLD)
-            stdscr.addstr(box_y + box_height - 1, box_x + box_width - 1, "┘", curses.color_pair(3) | curses.A_BOLD)
-            
-            stdscr.attroff(curses.color_pair(3) | curses.A_BOLD)
+                stdscr.addstr(box_y + y, box_x, "│", border_attr)
+                stdscr.addstr(
+                    box_y + y, box_x + box_width - 1, "│", border_attr
+                )
 
-            # Draw help content
-            for i, (text, style) in enumerate(help_text):
+            stdscr.addstr(box_y, box_x, "┌", border_attr)
+            stdscr.addstr(box_y, box_x + box_width - 1, "┐", border_attr)
+            stdscr.addstr(
+                box_y + box_height - 1, box_x, "└", border_attr
+            )
+            stdscr.addstr(
+                box_y + box_height - 1,
+                box_x + box_width - 1,
+                "┘",
+                border_attr,
+            )
+
+            visible = HELP_TEXT[scroll : scroll + visible_lines]
+            for i, (text, style) in enumerate(visible):
                 y = box_y + 1 + i
-
                 if style == "header":
                     attr = curses.color_pair(1) | curses.A_BOLD
                 elif style == "section":
                     attr = curses.color_pair(2) | curses.A_BOLD
                 else:
                     attr = curses.color_pair(1)
+                stdscr.addstr(
+                    y,
+                    box_x + 2,
+                    text.ljust(text_width)[:text_width],
+                    attr,
+                )
 
-                stdscr.addstr(y, box_x + 2, text.ljust(box_width - 4)[:box_width - 4], attr)
-
-            # Draw footer
-            footer = "Press ? or ESC to close"
-            stdscr.addstr(box_y + box_height - 2, box_x + 2, footer.ljust(box_width - 4), curses.color_pair(5) | curses.A_DIM)
+            if max_scroll:
+                footer = "↑/↓ scroll • ?/ESC close"
+            else:
+                footer = "Press ? or ESC to close"
+            stdscr.addstr(
+                box_y + box_height - 2,
+                box_x + 2,
+                footer.ljust(text_width)[:text_width],
+                curses.color_pair(5) | curses.A_DIM,
+            )
 
         except curses.error:
             pass

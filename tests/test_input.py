@@ -83,6 +83,25 @@ class TestHandleInput:
 
             mock_normal.assert_called_once_with("j")
 
+    def test_handle_input_help_mode_scrolls(self):
+        """Help overlay owns j/k and other navigation keys."""
+        handler = self._create_handler()
+        handler.state.show_help = True
+        handler.ui.get_help_max_scroll.return_value = 7
+
+        handler.handle_input("j")
+
+        handler.state.scroll_help.assert_called_once_with(1, 7)
+
+    def test_handle_input_help_mode_escape_closes(self):
+        """ESC closes the help overlay instead of reaching channel input."""
+        handler = self._create_handler()
+        handler.state.show_help = True
+
+        handler.handle_input(chr(27))
+
+        handler.state.hide_help.assert_called_once()
+
     def _create_handler(self):
         """Helper to create InputHandler."""
         playback = Mock(spec=PlaybackController)
@@ -222,13 +241,13 @@ class TestHandleSearchInput:
 
         handler.state.navigate_up.assert_called_once()
 
-    def test_search_input_k_navigates_up(self):
-        """Should navigate up on 'k'.
-        
-        Note: This test is skipped because the source code has a bug where
-        printable character check comes before navigation check.
-        """
-        pytest.skip("Source code bug: 'k' is treated as search char before navigation check")
+    def test_search_input_k_types_character(self):
+        """Search is text input, so 'k' must be added to the query."""
+        handler = self._create_handler()
+
+        handler._handle_search_input("k")
+
+        handler.state.add_search_char.assert_called_once_with("k")
 
     def test_search_input_down_navigates(self):
         """Should navigate down on Down arrow."""
@@ -239,13 +258,13 @@ class TestHandleSearchInput:
 
         handler.state.navigate_down.assert_called()
 
-    def test_search_input_j_navigates_down(self):
-        """Should navigate down on 'j'.
-        
-        Note: This test is skipped because the source code has a bug where
-        printable character check comes before navigation check.
-        """
-        pytest.skip("Source code bug: 'j' is treated as search char before navigation check")
+    def test_search_input_j_types_character(self):
+        """Search is text input, so 'j' must be added to the query."""
+        handler = self._create_handler()
+
+        handler._handle_search_input("j")
+
+        handler.state.add_search_char.assert_called_once_with("j")
 
     def test_search_input_page_up_volume(self):
         """Should increase volume on Page Up when playing."""
@@ -273,21 +292,22 @@ class TestHandleSearchInput:
         handler.state.is_searching = True
         selected_channel = Mock()
         handler.state.get_selected_channel.return_value = selected_channel
-        handler.state.get_all_channels.return_value = [selected_channel]
+        handler.state.get_channels_to_display.return_value = [selected_channel]
         selected_channel.id = "test"
         handler.state.current_index = 0
 
         handler._handle_search_input(curses.KEY_ENTER)
 
         handler.playback.play_channel.assert_called()
+        handler.state.set_current_index.assert_called_once_with(0)
 
-    def test_search_input_l_plays_channel(self):
-        """Should play selected channel on 'l'.
-        
-        Note: This test is skipped because the source code has a bug where
-        printable character check comes before navigation check.
-        """
-        pytest.skip("Source code bug: 'l' is treated as search char before play check")
+    def test_search_input_l_types_character(self):
+        """Search is text input, so 'l' must be added to the query."""
+        handler = self._create_handler()
+
+        handler._handle_search_input("l")
+
+        handler.state.add_search_char.assert_called_once_with("l")
 
     def _create_handler(self):
         """Helper to create InputHandler."""

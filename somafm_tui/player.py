@@ -7,7 +7,6 @@ Refactored architecture with separated concerns:
 - UIScreen: Display rendering
 """
 
-import json
 import os
 import shutil
 import sys
@@ -15,8 +14,10 @@ import time
 import logging
 import signal
 import threading
+import queue
+import tempfile
 import locale
-from typing import Optional, Any, Dict, List, Callable
+from typing import Optional, Any, Dict, List, Callable, TYPE_CHECKING
 
 # Set locale to C for MPV compatibility
 locale.setlocale(locale.LC_NUMERIC, "C")
@@ -98,22 +99,15 @@ def check_dependencies() -> None:
             print("Note: Optional dependencies are missing. The app will work,")
             print("but some features may be disabled.")
             print("=" * 60)
-            input("\nPress Enter to continue...")
 
 
-# Module-level imports (after dependency check function definition)
-# These are safe to import at module level because check_dependencies() is defined above
+# Module-level imports. Keep heavy/optional dependencies out of the module
+# namespace: they are imported only when the player is actually started.
 import curses
-import mpv
-import requests
 
-# Imports for module-level constants and functions
 from somafm_tui.config import CONFIG_DIR, CONFIG_FILE, HOME, set_allowed_themes
 from somafm_tui.themes import get_theme_names, apply_theme
 from somafm_tui.models import TrackMetadata, Channel
-from somafm_tui.ui import UIScreen
-from somafm_tui.timer import SleepTimer
-from somafm_tui.core import PlaybackController, StateManager, InputHandler
 from somafm_tui.cli import (
     parse_args,
     validate_args,
@@ -122,21 +116,34 @@ from somafm_tui.cli import (
     print_themes,
 )
 
+if TYPE_CHECKING:
+    from somafm_tui.mpris_service import MPRISService
+
+
+def _get_temp_dir() -> str:
+    """Return a per-user private temporary directory."""
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime_dir and os.path.isdir(runtime_dir):
+        return os.path.join(runtime_dir, "somafm_tui")
+    return os.path.join(tempfile.gettempdir(), f"somafmtmp-{os.getuid()}")
+
 
 # Constants
-TEMP_DIR = "/tmp/.somafmtmp"
+TEMP_DIR = _get_temp_dir()
 CACHE_DIR = os.path.join(TEMP_DIR, "cache")
 CHANNEL_CACHE_FILE = os.path.join(CACHE_DIR, "channels.json")
-CHANNEL_USAGE_FILE = os.path.join(CONFIG_DIR, "channel_usage.json")
-CHANNEL_FAVORITES_FILE = os.path.join(CONFIG_DIR, "channel_favorites.json")
-TRACK_FAVORITES_FILE = os.path.join(CONFIG_DIR, "track_favorites.json")
 
 
 def ensure_directories() -> None:
     """Create required directories and migrate old config if needed."""
-    os.makedirs(CONFIG_DIR, exist_ok=True)
-    os.makedirs(TEMP_DIR, exist_ok=True)
-    os.makedirs(CACHE_DIR, exist_ok=True)
+    os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
+    os.makedirs(TEMP_DIR, mode=0o700, exist_ok=True)
+    os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
+    # The temp directory is per-user and may already exist with wider mode.
+    try:
+        os.chmod(TEMP_DIR, 0o700)
+    except OSError:
+        pass
     
     # Migrate from old ~/.somafm_tui to XDG ~/.config/somafm_tui
     old_config_dir = os.path.join(HOME, ".somafm_tui")
@@ -165,12 +172,16 @@ def _migrate_old_config(old_dir: str) -> None:
                 logging.warning(f"Failed to migrate {filename}: {e}")
 
 
-def setup_logging() -> None:
-    """Configure logging."""
+def setup_logging(verbose: bool = False) -> None:
+    """Configure logging.
+
+    Args:
+        verbose: Enable DEBUG level logging.
+    """
     ensure_directories()
     logging.basicConfig(
         filename=os.path.join(TEMP_DIR, "somafm.log"),
-        level=logging.DEBUG,
+        level=logging.DEBUG if verbose else logging.INFO,
         format="%(asctime)s - %(levelname)s - %(message)s",
     )
 
@@ -199,8 +210,13 @@ def _create_signal_handler(player_instance: "SomaFMPlayer") -> Callable[[int, An
         # Get the actual object from weak reference
         player = weak_player()
         if player is not None:
+            # Keep these flags in sync even if the player is a lightweight
+            # test double without request_stop().
             player._signal_received = True
             player.running = False
+            request_stop = getattr(player, "request_stop", None)
+            if callable(request_stop):
+                request_stop()
         # If player is None, it was already garbage collected - nothing to do
 
     return handler
@@ -219,39 +235,58 @@ class SomaFMPlayer:
         self,
         config: Optional[Dict[str, Any]] = None,
         channels: Optional[List[Channel]] = None,
+        config_file: Optional[str] = None,
     ):
         self.had_error = False
         self._signal_received = False
-        self._data_lock = threading.Lock()  # Lock for thread-safe data access
+        self.running = True
+        self._pending_commands: "queue.Queue[Callable[[], None]]" = queue.Queue()
         self._prev_show_help = False  # Track help state for full redraw on close
         self._prev_sleep_overlay = False  # Track sleep overlay for ghost cleanup
         ensure_directories()
         setup_logging()
-        self._setup_signal_handlers()
 
-        # Dependencies already checked by check_dependencies() at module load
+        # Custom configuration paths (--config) must not touch the default paths.
+        self.config_file = os.path.abspath(config_file or CONFIG_FILE)
+        self.config_dir = os.path.dirname(self.config_file)
+        os.makedirs(self.config_dir, mode=0o700, exist_ok=True)
+        self.cache_dir = CACHE_DIR
+        self.channel_usage_file = os.path.join(self.config_dir, "channel_usage.json")
+        self.channel_favorites_file = os.path.join(
+            self.config_dir, "channel_favorites.json"
+        )
+        self.track_favorites_file = os.path.join(
+            self.config_dir, "track_favorites.json"
+        )
+
         # Initialize allowed themes whitelist for security
         theme_names = get_theme_names()
         set_allowed_themes(set(theme_names))
 
-        # Load configuration
-        self.config = config if config is not None else validate_config(load_config())
+        # Load/validate configuration. The CLI may pass an already merged dict.
+        from somafm_tui.config import load_config, validate_config
+
+        if config is None:
+            config = load_config(self.config_file)
+        self.config = validate_config(config)
 
         # Initialize MPV player
         self._init_mpv()
 
         # Fetch or use provided channels
-        if channels is not None:
-            self.channels = channels
-        else:
-            self._fetch_channels()
+        self.channels = channels if channels is not None else self._fetch_channels()
 
-        # Initialize UI
+        # Initialize UI (lazy: keeps the module importable without curses UI deps)
+        from somafm_tui.ui import UIScreen
+
         self.ui_screen = UIScreen()
         self.stdscr: Optional[curses.window] = None
 
         # Initialize core components
         self._init_components()
+
+        # Signal handlers are installed only after state exists.
+        self._setup_signal_handlers()
 
         # Initialize MPRIS
         self._init_mpris()
@@ -261,16 +296,26 @@ class SomaFMPlayer:
 
     def _init_mpv(self) -> None:
         """Initialize MPV player."""
-        self.player = mpv.MPV(input_default_bindings=True, input_vo_keyboard=True, osc=True)
+        import mpv
+
+        volume = int(self.config.get("volume", 100))
+        self.player = mpv.MPV(
+            input_default_bindings=True,
+            input_vo_keyboard=True,
+            osc=True,
+            volume=volume,
+        )
 
     def _init_components(self) -> None:
         """Initialize core application components."""
+        from somafm_tui.core import PlaybackController, StateManager, InputHandler
+
         # Initialize state manager first (needed by playback controller)
         self.state = StateManager(
             config=self.config,
             channels=self.channels,
-            cache_dir=CACHE_DIR,
-            config_file=CONFIG_FILE,
+            cache_dir=self.cache_dir,
+            config_file=self.config_file,
         )
 
         # Playback controller
@@ -280,11 +325,14 @@ class SomaFMPlayer:
             ui_screen=self.ui_screen,
             state_manager=self.state,
             config=self.config,
-            cache_dir=CACHE_DIR,
-            channel_usage_file=CHANNEL_USAGE_FILE,
-            channel_favorites_file=CHANNEL_FAVORITES_FILE,
-            track_favorites_file=TRACK_FAVORITES_FILE,
+            cache_dir=self.cache_dir,
+            channel_usage_file=self.channel_usage_file,
+            channel_favorites_file=self.channel_favorites_file,
+            track_favorites_file=self.track_favorites_file,
         )
+
+        # Apply the configured volume even if mpv already received it.
+        self.playback.set_volume(int(self.config.get("volume", 100)))
 
         # Input handler
         self.input_handler = InputHandler(
@@ -300,8 +348,8 @@ class SomaFMPlayer:
         self.playback.set_on_playback_change(self._on_state_change)
 
     def _init_mpris(self) -> None:
-        """Initialize MPRIS service."""
-        self.mpris_service: Optional[MPRISService] = None
+        """Initialize MPRIS service (optional, requires dbus-next)."""
+        self.mpris_service: Optional["MPRISService"] = None
         self.mpris_thread: Optional[threading.Thread] = None
 
         if not self.config.get("dbus_allowed", False):
@@ -309,7 +357,16 @@ class SomaFMPlayer:
             return
 
         try:
-            self.mpris_service = MPRISService(self, cache_dir=CACHE_DIR)
+            from somafm_tui.mpris_service import MPRISService, run_mpris_loop
+        except (ImportError, ModuleNotFoundError) as e:
+            logging.warning(
+                "MPRIS/D-Bus not available: %s. Install dbus-next for media keys support.",
+                e,
+            )
+            return
+
+        try:
+            self.mpris_service = MPRISService(self, cache_dir=self.cache_dir)
             self.mpris_thread = threading.Thread(
                 target=run_mpris_loop, args=(self.mpris_service,), daemon=True
             )
@@ -319,80 +376,97 @@ class SomaFMPlayer:
             # Wire up MPRIS to playback controller
             self.playback.set_mpris_service(self.mpris_service)
 
-        except (ImportError, ModuleNotFoundError) as e:
-            logging.warning(f"MPRIS/D-Bus not available: {e}. Install dbus-next for media keys support.")
         except (OSError, IOError) as e:
             logging.error(f"MPRIS service I/O error: {e}")
+        except Exception as e:  # pragma: no cover - depends on system D-Bus
+            logging.error("Failed to initialize MPRIS: %s", e)
 
-    def _fetch_channels(self, async_mode: bool = False) -> None:
-        """Fetch channel list.
-        
-        Args:
-            async_mode: If True, fetch channels asynchronously (non-blocking)
-        """
-        if async_mode:
-            self._fetch_channels_async()
-        else:
-            self._fetch_channels_sync()
+    def _fetch_channels(self) -> List[Channel]:
+        """Fetch the channel list, sorted by local usage."""
+        from somafm_tui.channels import (
+            clean_channel_usage,
+            fetch_channels,
+            load_channel_usage,
+            save_channel_usage,
+            sort_channels_by_usage,
+        )
 
-    def _fetch_channels_sync(self) -> None:
-        """Fetch channel list synchronously (blocking)."""
         try:
             channels = fetch_channels(cache_file=CHANNEL_CACHE_FILE)
 
             # Load usage and sort
-            usage = load_channel_usage(CHANNEL_USAGE_FILE)
+            usage = load_channel_usage(self.channel_usage_file)
             valid_ids = {ch.id for ch in channels}
             usage = clean_channel_usage(usage, valid_ids)
 
-            # Thread-safe update of shared data
-            with self._data_lock:
-                self.channels = sort_channels_by_usage(channels, usage)
-            save_channel_usage(CHANNEL_USAGE_FILE, usage)
+            sorted_channels = sort_channels_by_usage(channels, usage)
+            save_channel_usage(self.channel_usage_file, usage)
+            self.channels = sorted_channels
+            return sorted_channels
 
         except (ConnectionError, TimeoutError) as e:
-            logging.error(f"Network error fetching channels: {e}")
-            print(f"Error: Cannot connect to SomaFM API. Check your internet connection.")
-            sys.exit(1)
-        except (json.JSONDecodeError, IOError) as e:
-            logging.error(f"Error processing channel data: {e}")
-            print(f"Error: Failed to process channel data.")
-            sys.exit(1)
-        except Exception as e:
-            logging.error(f"Unexpected error fetching channels: {e}")
-            print(f"Error fetching channel list: {e}")
-            sys.exit(1)
+            logging.error("Network error fetching channels: %s", e)
+            raise ConnectionError(
+                "Cannot connect to the SomaFM API. Check your internet connection."
+            ) from e
+        except (OSError, ValueError) as e:
+            logging.error("Error processing channel data: %s", e)
+            raise RuntimeError("Failed to process channel data.") from e
 
-    def _fetch_channels_async(self) -> None:
-        """Fetch channel list asynchronously (non-blocking).
+    def request_stop(self) -> None:
+        """Request a graceful shutdown from any thread/signal handler."""
+        self._signal_received = True
+        self.running = False
+        state = getattr(self, "state", None)
+        if state is not None:
+            state.set_signal_received()
+            state.stop()
 
-        Shows loading message and updates UI when complete.
-        """
-        # Start with empty channels, show loading message
-        with self._data_lock:
-            self.channels = []
+    def call_on_main_thread(self, callback: Callable[[], None]) -> None:
+        """Schedule a UI/state mutation on the curses main thread."""
+        if threading.current_thread() is threading.main_thread():
+            callback()
+        else:
+            self._pending_commands.put(callback)
 
-        def on_channels_loaded(channels_opt: Optional[List[Channel]]):
-            """Callback when channels are loaded."""
-            if channels_opt:
-                try:
-                    # Load usage and sort
-                    usage = load_channel_usage(CHANNEL_USAGE_FILE)
-                    valid_ids = {ch.id for ch in channels_opt}
-                    usage = clean_channel_usage(usage, valid_ids)
+    def _process_pending_commands(self) -> None:
+        """Run callbacks queued by MPV/D-Bus worker threads."""
+        while True:
+            try:
+                callback = self._pending_commands.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                callback()
+            except Exception:
+                logging.exception("Error processing queued command")
 
-                    # Thread-safe update of shared data
-                    with self._data_lock:
-                        self.channels = sort_channels_by_usage(channels_opt, usage)
-                        save_channel_usage(CHANNEL_USAGE_FILE, usage)
+    def _handle_metadata(self, track_info: str) -> None:
+        """Parse and apply an ICY metadata update on the main thread."""
+        for separator in [" - ", " – "]:
+            if separator in track_info:
+                parts = track_info.split(separator, 1)
+                if len(parts) == 2:
+                    channel_name = (
+                        self.playback.current_channel.title
+                        if self.playback.current_channel
+                        else None
+                    )
+                    metadata = TrackMetadata(
+                        artist=parts[0].strip(),
+                        title=parts[1].strip(),
+                        duration="--:--",
+                        channel_name=channel_name,
+                    )
+                    self.playback.update_metadata(metadata)
+                    if self.stdscr:
+                        self._display_interface()
 
-                        # Re-initialize components with loaded channels
-                        if hasattr(self, 'state'):
-                            self.state.channels = self.channels
-                except (json.JSONDecodeError, IOError) as e:
-                    logging.error(f"Error processing loaded channels: {e}")
-                except (OSError, ValueError) as e:
-                    logging.error(f"Channel data error: {e}")
+                    if self.mpris_service and self.config.get(
+                        "dbus_send_metadata", False
+                    ):
+                        self.mpris_service.update_metadata(metadata.to_dict())
+                    break
 
     def _setup_metadata_observer(self) -> None:
         """Setup MPV metadata observer."""
@@ -401,28 +475,11 @@ class SomaFMPlayer:
             if value:
                 track_info = value.get("icy-title", "")
                 if track_info:
-                    for separator in [" - ", " – "]:
-                        if separator in track_info:
-                            parts = track_info.split(separator, 1)
-                            if len(parts) == 2:
-                                channel_name = (
-                                    self.playback.current_channel.title
-                                    if self.playback.current_channel
-                                    else None
-                                )
-                                metadata = TrackMetadata(
-                                    artist=parts[0].strip(),
-                                    title=parts[1].strip(),
-                                    duration="--:--",
-                                    channel_name=channel_name,
-                                )
-                                self.playback.update_metadata(metadata)
-                                if self.stdscr:
-                                    self._display_interface()
-
-                                if self.mpris_service and self.config.get("dbus_send_metadata", False):
-                                    self.mpris_service.update_metadata(metadata.to_dict())
-                                break
+                    # MPV calls this on its event thread. Never touch curses or
+                    # state from there; defer the update to the main loop.
+                    self.call_on_main_thread(
+                        lambda info=track_info: self._handle_metadata(info)
+                    )
 
     def _setup_signal_handlers(self) -> None:
         """Set up signal handlers for graceful shutdown."""
@@ -443,7 +500,9 @@ class SomaFMPlayer:
         if not self.stdscr:
             return
 
-        channel_favorites = self.state.get_channel_favorites(CHANNEL_FAVORITES_FILE)
+        channel_favorites = self.state.get_channel_favorites(
+            self.channel_favorites_file
+        )
         channels_to_display = self.state.get_channels_to_display()
 
         # Update scroll offset
@@ -483,6 +542,7 @@ class SomaFMPlayer:
             show_help=self.state.show_help,
             current_bitrate=self.playback.current_bitrate,
             show_footer=self.state.show_footer,
+            help_scroll=self.state.help_scroll,
         )
 
         # Show sleep overlay if active
@@ -503,6 +563,9 @@ class SomaFMPlayer:
 
     def _on_state_change(self) -> None:
         """Callback for state changes."""
+        if threading.current_thread() is not threading.main_thread():
+            self.call_on_main_thread(self._on_state_change)
+            return
         if self.stdscr:
             # Force full redraw when help overlay closes to clean up artifacts
             if self._prev_show_help and not self.state.show_help:
@@ -512,6 +575,9 @@ class SomaFMPlayer:
 
     def _on_theme_change(self, new_theme: str) -> None:
         """Callback for theme changes."""
+        if threading.current_thread() is not threading.main_thread():
+            self.call_on_main_thread(lambda: self._on_theme_change(new_theme))
+            return
         # Сбрасываем кэш UI для принудительной полной перерисовки
         self.ui_screen.invalidate_cache()
         
@@ -564,6 +630,8 @@ class SomaFMPlayer:
                 _last_timer_check = 0.0
 
                 while self.state.is_running():
+                    # Apply MPV/D-Bus updates only on the curses thread.
+                    self._process_pending_commands()
                     current_time = time.time()
 
                     # Check sleep timer every 10 seconds (not every cycle)
@@ -607,6 +675,8 @@ class SomaFMPlayer:
                         time.sleep(0.05)
                         continue
 
+                    self._process_pending_commands()
+
             except (KeyboardInterrupt, SystemExit):
                 # Normal shutdown on user request or signal
                 logging.info("Application shutdown requested")
@@ -640,125 +710,125 @@ class SomaFMPlayer:
 
 def main() -> None:
     """Entry point with CLI argument support."""
-    # Check dependencies first (before any imports that might fail)
-    check_dependencies()
-
-    # Runtime imports are now at module level (after check_dependencies function)
-    # Additional imports that depend on runtime configuration
-    from somafm_tui.config import load_config, save_config, validate_config
-    from somafm_tui.themes import get_color_themes, init_custom_colors, apply_theme, load_themes_raw
-    from somafm_tui.channels import (
-        fetch_channels,
-        fetch_channels_async,
-        load_favorites,
-        load_channel_usage,
-        save_channel_usage,
-        clean_channel_usage,
-        sort_channels_by_usage,
-        filter_channels_by_query,
-    )
-    from somafm_tui.mpris_service import MPRISService, run_mpris_loop
-
     args = parse_args()
 
     if not validate_args(args):
         sys.exit(1)
 
-    # Handle list-themes (no initialization needed)
+    # This command only needs the theme file, not mpv/requests/dbus.
     if args.list_themes:
         from somafm_tui.themes import load_themes_raw
-        themes = load_themes_raw()
-        print_themes(themes)
-        sys.exit(0)
 
-    # For other commands, we need to initialize the player
+        print_themes(load_themes_raw())
+        return
+
+    check_dependencies()
+
+    from somafm_tui.channels import (
+        clean_channel_usage,
+        fetch_channels,
+        filter_channels_by_query,
+        load_channel_usage,
+        load_favorites,
+        sort_channels_by_usage,
+    )
+    from somafm_tui.config import load_config, validate_config
+
     ensure_directories()
-    setup_logging()
+    setup_logging(verbose=args.verbose)
 
-    # Load configuration
-    config = validate_config(load_config())
+    # Custom --config paths get their own config and data files.
+    config_path = os.path.abspath(args.config or CONFIG_FILE)
+    config_dir = os.path.dirname(config_path)
+    channel_usage_file = os.path.join(config_dir, "channel_usage.json")
+    channel_favorites_file = os.path.join(config_dir, "channel_favorites.json")
 
-    # Initialize allowed themes whitelist for security (CLI mode)
-    theme_names = get_theme_names()
-    set_allowed_themes(set(theme_names))
+    # Initialize allowed themes whitelist before validating the theme value.
+    set_allowed_themes(set(get_theme_names()))
 
-    # Apply CLI overrides to config
+    config = load_config(config_path)
     if args.theme:
         config["theme"] = args.theme
     if args.volume is not None:
         config["volume"] = args.volume
     if args.no_dbus:
         config["dbus_allowed"] = False
-    if args.config:
-        # Alternative config file handling
-        pass
+    config = validate_config(config)
 
     # Fetch channels
     try:
         channels = fetch_channels(cache_file=CHANNEL_CACHE_FILE)
-        usage = load_channel_usage(CHANNEL_USAGE_FILE)
+        usage = load_channel_usage(channel_usage_file)
         valid_ids = {ch.id for ch in channels}
         usage = clean_channel_usage(usage, valid_ids)
         channels = sort_channels_by_usage(channels, usage)
     except (ConnectionError, TimeoutError) as e:
-        logging.error(f"Network error fetching channels: {e}")
-        print(f"Error: Cannot connect to SomaFM API. Check your internet connection.")
-        sys.exit(1)
-    except (json.JSONDecodeError, IOError) as e:
-        logging.error(f"Error processing channel data: {e}")
-        print(f"Error: Failed to process channel data.")
+        logging.error("Network error fetching channels: %s", e)
+        print("Error: Cannot connect to the SomaFM API. Check your internet connection.")
         sys.exit(1)
     except (OSError, ValueError) as e:
-        logging.error(f"Channel data error: {e}")
-        print(f"Error: Invalid channel data.")
+        logging.error("Error processing channel data: %s", e)
+        print("Error: Failed to process channel data.")
         sys.exit(1)
 
     # Handle list-channels
     if args.list_channels:
         print_channels(channels)
-        sys.exit(0)
+        return
 
     # Handle search
     if args.search:
-        from somafm_tui.channels import filter_channels_by_query
         filtered = filter_channels_by_query(channels, args.search)
         if filtered:
             print(f"\nSearch results for '{args.search}':")
             print_channels(filtered)
         else:
             print(f"No channels found matching '{args.search}'")
-        sys.exit(0)
+        return
 
     # Handle favorites
     if args.favorites:
-        favorites = load_favorites(CHANNEL_FAVORITES_FILE)
+        favorites = load_favorites(channel_favorites_file)
         print_favorites(channels, favorites)
-        sys.exit(0)
+        return
 
     # Create player with configured settings
-    player = SomaFMPlayer(config=config, channels=channels)
+    player = SomaFMPlayer(
+        config=config,
+        channels=channels,
+        config_file=config_path,
+    )
 
     # Handle sleep timer from CLI
     if args.sleep:
         player.state.set_sleep_timer(args.sleep)
         print(f"Sleep timer set for {args.sleep} minutes")
 
-    # Handle play argument
+    # Handle --play: select and start the channel before the UI loop.
     if args.play:
-        # Find channel by ID or name
         play_channel = None
         for ch in player.channels:
             if ch.id == args.play or ch.title.lower() == args.play.lower():
                 play_channel = ch
                 break
 
-        if play_channel:
-            print(f"Playing: {play_channel.title}")
-            # Will be played when UI starts
-        else:
+        if play_channel is None:
             print(f"Channel '{args.play}' not found")
             print("Use --list-channels to see available channels")
+            player._cleanup()
             sys.exit(1)
+
+        # The requested channel may be hidden by favorites-only mode. Show it
+        # for this session instead of failing with "not found".
+        displayed = player.state.get_channels_to_display()
+        if play_channel not in displayed:
+            player.state.show_only_favorites = False
+            displayed = player.state.get_channels_to_display()
+
+        play_index = displayed.index(play_channel)
+        player.state.current_index = play_index
+        print(f"Playing: {play_channel.title}")
+        player.playback.play_channel(play_channel, play_index)
 
     # Run interactive mode
     player.run()
