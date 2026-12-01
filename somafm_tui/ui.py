@@ -220,6 +220,7 @@ class UIScreen:
         self._prev_is_playing: bool = False
         self._prev_metadata_hash: int = 0
         self._prev_search_query: str = ""
+        self._prev_is_searching: bool = False
         self._prev_show_help: bool = False
         self._prev_bitrate: str = ""
         self._prev_history_hash: int = 0
@@ -238,6 +239,7 @@ class UIScreen:
         self._prev_is_playing = False
         self._prev_metadata_hash = 0
         self._prev_search_query = ""
+        self._prev_is_searching = False
         self._prev_show_help = False
         self._prev_bitrate = ""
         self._prev_history_hash = 0
@@ -305,7 +307,13 @@ class UIScreen:
         )
         metadata_changed = metadata_hash != self._prev_metadata_hash
         history_changed = history_hash != self._prev_history_hash
-        search_changed = search_query != self._prev_search_query
+        # Track both the query text and the search-mode flag: entering or
+        # leaving search with an empty query must trigger a full redraw,
+        # otherwise the "Search:" prompt line is never cleared (Esc bug).
+        search_changed = (
+            search_query != self._prev_search_query
+            or is_searching != self._prev_is_searching
+        )
         help_changed = show_help != self._prev_show_help
 
         # Cache was invalidated (e.g., after resize or theme change) - force full redraw
@@ -352,6 +360,7 @@ class UIScreen:
         self._prev_is_playing = is_playing
         self._prev_metadata_hash = metadata_hash
         self._prev_search_query = search_query
+        self._prev_is_searching = is_searching
         self._prev_show_help = show_help
         self._prev_bitrate = current_bitrate
         self._prev_history_hash = history_hash

@@ -363,3 +363,72 @@ class TestHelpOverlay:
         )
         assert "Quit" in rendered
         assert "Keyboard Shortcuts" not in rendered
+
+
+class TestSearchPromptRedraw:
+    """Regression: search-mode transitions must trigger a full redraw.
+
+    Bug: the redraw cache tracked only the query text, not the search-mode
+    flag. Pressing "/" and then Esc without typing left the "Search:" prompt
+    on screen because the empty query compared equal and only a partial
+    redraw ran, which never clears the prompt line.
+    """
+
+    @staticmethod
+    def _channels():
+        return [Channel(id="dronezone", title="Drone Zone")]
+
+    @staticmethod
+    def _stdscr():
+        stdscr = Mock()
+        stdscr.getmaxyx.return_value = (24, 80)
+        return stdscr
+
+    def _screen(self):
+        screen = UIScreen()
+        screen._full_redraw = Mock()
+        screen._partial_redraw = Mock()
+        return screen
+
+    def _display(self, screen, is_searching, search_query=""):
+        screen.display(
+            self._stdscr(),
+            self._channels(),
+            0,
+            0,
+            set(),
+            is_searching=is_searching,
+            search_query=search_query,
+        )
+
+    def test_enter_search_with_empty_query_full_redraws(self):
+        screen = self._screen()
+        self._display(screen, is_searching=False)   # baseline (cache empty)
+        assert screen._full_redraw.call_count == 1
+        assert screen._partial_redraw.call_count == 0
+
+        self._display(screen, is_searching=True, search_query="")  # "/"
+
+        # Entering search must not be a silent partial redraw.
+        assert screen._full_redraw.call_count == 2
+        assert screen._partial_redraw.call_count == 0
+
+    def test_esc_with_empty_query_clears_prompt(self):
+        screen = self._screen()
+        self._display(screen, is_searching=True, search_query="")   # "/"
+
+        self._display(screen, is_searching=False, search_query="")  # Esc
+
+        # Leaving search with an empty query must full-redraw so the
+        # prompt line is cleared instead of staying on screen.
+        assert screen._full_redraw.call_count == 2
+        assert screen._partial_redraw.call_count == 0
+
+    def test_typing_keeps_full_redraw_behavior(self):
+        screen = self._screen()
+        self._display(screen, is_searching=True, search_query="")
+
+        self._display(screen, is_searching=True, search_query="d")
+
+        assert screen._full_redraw.call_count == 2
+        assert screen._partial_redraw.call_count == 0
